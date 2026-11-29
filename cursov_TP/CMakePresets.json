@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "mingw-release",
+      "displayName": "MinGW Release (статическая musiccore)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_SHARED_LIBS": "OFF",
+        "CMAKE_C_COMPILER": "C:/msys64/ucrt64/bin/gcc.exe",
+        "CMAKE_CXX_COMPILER": "C:/msys64/ucrt64/bin/g++.exe"
+      }
+    },
+    {
+      "name": "mingw-debug",
+      "displayName": "MinGW Debug (отладка, символы)",
+      "inherits": "mingw-release",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "mingw-dll",
+      "displayName": "MinGW Release (musiccore.dll) — тема 4",
+      "inherits": "mingw-release",
+      "binaryDir": "${sourceDir}/build/dll",
+      "cacheVariables": { "BUILD_SHARED_LIBS": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "mingw-release", "configurePreset": "mingw-release" },
+    { "name": "mingw-debug",   "configurePreset": "mingw-debug" },
+    { "name": "mingw-dll",     "configurePreset": "mingw-dll" }
+  ]
+}

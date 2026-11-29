@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build studio (g++ напрямую)",
+      "type": "shell",
+      "command": "g++",
+      "args": [
+        "-std=c++17", "-O2", "-g", "-Iinclude",
+        "src/Theory.cpp", "src/Generator.cpp", "src/Synth.cpp",
+        "src/Audio.cpp", "src/IO.cpp", "src/Console.cpp", "src/main.cpp",
+        "-o", "studio.exe", "-lwinmm", "-static"
+      ],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    }
+  ]
+}

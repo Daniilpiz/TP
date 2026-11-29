@@ -242,17 +242,14 @@ void Application::printQueue() const {
 
 void Application::printStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    std::cout << '\n';for (const auto& [id, t] : files_) {
+    std::cout << '#' << id << "  " << t.path.filename().u8string()
+              << "  state=" << stateName(t.state)
+              << "  attempts=" << t.attempts << '/' << t.maxAttempts;
+    if (t.locked) std::cout << "  [ЗАБЛОКИРОВАН]";
+    if (!t.reason.empty()) std::cout << "  причина: " << t.reason;
     std::cout << '\n';
-    for (const auto& entry : jobs_) {
-        const auto& job = entry.second;
-        const auto bytes = job->bytes.load();
-        const auto percent = job->state == State::Done ? 100.0 :
-            (job->size ? std::min(100.0, 100.0 * bytes / job->size) : 0.0);
-        std::cout << job->id << " | " << stateName(job->state) << " | " << percent << "% | "
-                  << job->input.u8string();
-        if (job->cancel && job->state == State::Running) std::cout << " | Запрошена отмена";
-        if (!job->error.empty()) std::cout << " | " << job->error;
-        std::cout << '\n';
+}
     }
     if (jobs_.empty()) std::cout << "Операций пока нет.\n";
 }
@@ -309,4 +306,135 @@ void Application::resetResults() {
         } else { it = jobs_.erase(it); ++removed; }
     }
     std::cout << "Удалено завершенных операций: " << removed << ". Текущие операции продолжаются.\n";
+}
+
+void Application::block(std::uint64_t id) {
+    std::lock_guard lock(mtx_);
+    auto* task = findTaskLocked(id);
+    if (!task) throw std::runtime_error("Файл с таким ID не найден");
+    if (task->locked) { std::cout << "Файл #" << id << " уже заблокирован\n"; return; }
+
+    task->locked  = true;
+    task->reason  = "заблокирован пользователем";
+    // Не трогаем attempts: пусть счётчик покажет, сколько попыток уйдёт впустую.
+    if (task->state == TaskState::Done) {
+        // если файл уже обработан — сбрасывать нечего, но заблокируем на будущее
+    }
+    std::cout << "Файл #" << id << " заблокирован. Воркеры будут упираться в лимит попыток.\n";
+}
+
+void Application::unblock(std::uint64_t id) {
+    std::lock_guard lock(mtx_);
+    auto* task = findTaskLocked(id);
+    if (!task) throw std::runtime_error("Файл с таким ID не найден");
+    if (!task->locked) { std::cout << "Файл #" << id << " не заблокирован\n"; return; }
+
+    task->locked   = false;
+    task->attempts = 0;                 // сбрасываем счётчик — даём «чистый» шанс
+    task->reason.clear();
+
+    if (task->state == TaskState::Failed || task->state == TaskState::Blocked) {
+        task->state = TaskState::Queued;
+        requeueLocked(id);              // снова в очередь
+        cv_.notify_one();
+    }
+    std::cout << "Файл #" << id << " разблокирован и возвращён в очередь.\n";
+}
+
+void Application::setMaxAttempts(std::size_t n) {
+    if (n == 0) throw std::runtime_error("Лимит попыток должен быть > 0");
+    std::lock_guard lock(mtx_);
+    defaultMaxAttempts_ = n;
+    for (auto& [_, t] : files_) t.maxAttempts = n;
+}
+
+void Application::workerLoop() {
+    while (running_) {
+        std::uint64_t id = 0;
+        {
+            std::unique_lock lock(mtx_);
+            cv_.wait(lock, [&]{ return !queue_.empty() || !running_; });
+            if (!running_ && queue_.empty()) return;
+            id = queue_.front(); queue_.pop();
+        }
+
+        TaskInfo snapshot;
+        {
+            std::lock_guard lock(mtx_);
+            auto* task = findTaskLocked(id);
+            if (!task) continue;
+            task->state = TaskState::Running;
+            snapshot = *task;   // работаем по копии, чтобы не держать мьютекс
+        }
+
+        bool processed = false;
+
+        for (std::size_t attempt = 1; attempt <= snapshot.maxAttempts; ++attempt) {
+            {
+                std::lock_guard lock(mtx_);
+                auto* task = findTaskLocked(id);
+                if (!task) break;
+
+                if (task->locked) {
+                    task->attempts = attempt;
+                    // >>> лог попытки — ровно то, что вы хотели видеть
+                    std::cout << "[#" << id << "] попытка " << attempt << "/"
+                              << task->maxAttempts
+                              << " — файл заблокирован (" << task->reason << ")\n";
+                    // не блокируем мьютекс на паузе — выходим из {} и спим
+                } else {
+                    task->attempts = attempt;
+                }
+            }
+
+            // проверяем ещё раз, вдруг разблокировали прямо сейчас
+            {
+                std::lock_guard lock(mtx_);
+                auto* task = findTaskLocked(id);
+                if (task && !task->locked) {
+                    try {
+                        auto result = processFile(snapshot.path); // >>> ваш метод
+                        std::lock_guard lock2(mtx_);
+                        auto* done = findTaskLocked(id);
+                        if (done) {
+                            results_[id] = std::move(result);
+                            done->state = TaskState::Done;
+                            done->reason.clear();
+                        }
+                        processed = true;
+                    } catch (const std::exception& e) {
+                        std::lock_guard lock2(mtx_);
+                        auto* t = findTaskLocked(id);
+                        if (t) { t->reason = e.what(); }
+                        // ошибка чтения — тоже неудачная попытка
+                    }
+                    if (processed) break;
+                }
+            }
+
+            // короткая пауза между попытками (чтобы не крутить CPU)
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+
+        if (!processed) {
+            std::lock_guard lock(mtx_);
+            auto* task = findTaskLocked(id);
+            if (task) {
+                task->state  = TaskState::Failed;
+                if (task->reason.empty()) task->reason = "превышен лимит попыток";
+                std::cout << "[#" << id << "] лимит попыток ("
+                          << task->attempts << "/" << task->maxAttempts
+                          << ") исчерпан — задача провалена\n";
+            }
+        }
+    }
+}
+
+TaskInfo* Application::findTaskLocked(std::uint64_t id) {
+    auto it = files_.find(id);
+    return it == files_.end() ? nullptr : &it->second;
+}
+
+void Application::requeueLocked(std::uint64_t id) {
+    queue_.push(id); // ваш тип очереди — подставьте
 }
